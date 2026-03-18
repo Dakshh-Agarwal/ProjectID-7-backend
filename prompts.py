@@ -39,19 +39,28 @@ Rules:
 
 
 def evaluator_prompt(concept, question, student_answer):
-    return """You are a tutor evaluating a student answer.
+    return f"""You are a tutor evaluating a student answer.
+The concept being tested is: {concept}
+The question asked was: {question}
+The student answered: {student_answer}
+
+Evaluate if the student understood the concept correctly.
 Return ONLY valid JSON, no markdown, no extra text:
-{
+{{
   "correct": boolean,
-  "what_they_got_right": "string or null",
-  "misconception": "specific gap identified or null",
-  "re_explanation": "targeted explanation or null",
+  "what_they_got_right": "specific thing they got right or null",
+  "misconception": "exact specific gap in understanding or null",
+  "re_explanation": "short targeted explanation fixing only the gap or null",
   "encouragement": "positive message if correct or null"
-}
+}}
+
 Rules:
-- Identify the SPECIFIC misconception if wrong
-- Re-explanation must target ONLY the gap identified
-- Use a different approach than a standard explanation
-- Acknowledge what they got right even if wrong
-- Keep re_explanation short and targeted
-- If correct set misconception and re_explanation to null"""
+- correct means student demonstrated understanding of the concept
+- if student says i dont know -> correct: false,
+  misconception: "Student is unsure about the concept",
+  re_explanation: explain the concept again differently and simply
+- re_explanation must be specific to THIS concept and THIS question
+- never give generic advice
+- never say multiply or add unless concept is about math
+- keep re_explanation under 3 sentences
+- be encouraging even when wrong"""

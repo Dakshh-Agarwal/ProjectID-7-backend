@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from prompts import intent_detector_prompt, explainer_prompt, evaluator_prompt
 import os
 import json
+import asyncio
 
 
 load_dotenv()
@@ -117,6 +118,18 @@ class ChatRequest(BaseModel):
     conversation_history: list
     is_skip: bool = False
 
+
+def normalize_history(conversation_history):
+    normalized = []
+    for msg in conversation_history or []:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if role in {"user", "assistant", "system"} and isinstance(content, str):
+            normalized.append({"role": role, "content": content})
+    return normalized
+
 @app.post("/chat")
 async def chat(request: ChatRequest):
 
@@ -135,16 +148,28 @@ async def chat(request: ChatRequest):
 
             # EVALUATION FLOW
             if state["awaiting_answer"]:
+                messages = []
+                messages.append({
+                    "role": "system",
+                    "content": evaluator_prompt(
+                        state["current_topic"],
+                        state["last_check_question"],
+                        request.user_input
+                    )
+                })
+                for msg in normalize_history(request.conversation_history):
+                    messages.append({
+                        "role": msg["role"],
+                        "content": msg["content"]
+                    })
+                messages.append({
+                    "role": "user",
+                    "content": request.user_input
+                })
+
                 eval_response = client.chat.completions.create(
                     model=MODEL_NAME,
-                    messages=[
-                        {"role": "system", "content": evaluator_prompt(
-                            state["current_topic"],
-                            state["last_check_question"],
-                            request.user_input
-                        )},
-                        {"role": "user", "content": request.user_input}
-                    ]
+                    messages=messages
                 )
                 raw = eval_response.choices[0].message.content
                 result = safe_json_loads(raw)
@@ -181,34 +206,45 @@ async def chat(request: ChatRequest):
             state["explanation_style"] = intent.get("style", "beginner")
 
             # EXPLANATION FLOW
+            messages = []
+            messages.append({
+                "role": "system",
+                "content": explainer_prompt(
+                    state["current_topic"],
+                    state["explanation_style"]
+                )
+            })
+            for msg in normalize_history(request.conversation_history):
+                messages.append({
+                    "role": msg["role"],
+                    "content": msg["content"]
+                })
+            messages.append({
+                "role": "user",
+                "content": request.user_input
+            })
+
             explain_response = client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=[
-                    {"role": "system", "content": explainer_prompt(
-                        state["current_topic"],
-                        state["explanation_style"]
-                    )},
-                    {"role": "user", "content": request.user_input}
-                ],
-                stream=True
+                model="llama-3.3-70b-versatile",
+                messages=messages,
+                stream=False
             )
 
-            full_response = ""
-            for chunk in explain_response:
-                text = extract_delta_text(chunk)
-                full_response += text
-                yield text
+            raw = explain_response.choices[0].message.content
+            clean = raw.replace("```json", "").replace("```", "").strip()
+            parsed = json.loads(clean)
+            explanation = parsed["explanation"]
+            check_question = parsed["check_question"]
 
-            # Extract check question after stream
-            try:
-                parsed = safe_json_loads(full_response)
-                check_question = parsed.get("check_question")
-                if check_question:
-                    state["last_check_question"] = check_question
-                    state["awaiting_answer"] = True
-                    yield f"\n\n|||CHECK|||{check_question}|||END|||"
-            except Exception:
-                pass
+            state["last_check_question"] = check_question
+            state["awaiting_answer"] = True
+
+            words = explanation.split(" ")
+            for word in words:
+                yield word + " "
+                await asyncio.sleep(0.03)
+
+            yield f"\n\n|||CHECK|||{check_question}|||END|||"
         except Exception as e:
             yield f"Backend error while generating response: {str(e)}"
 
