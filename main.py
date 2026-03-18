@@ -3,18 +3,92 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from groq import Groq
+from openai import OpenAI
 from dotenv import load_dotenv
 from prompts import intent_detector_prompt, explainer_prompt, evaluator_prompt
 import os
 import json
 
+
 load_dotenv()
 app = FastAPI()
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+
+
+def get_provider_and_key():
+    configured_provider = os.getenv("API_PROVIDER", "auto").strip().lower()
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    xai_key = (os.getenv("XAI_API_KEY") or "").strip()
+
+    if configured_provider == "groq":
+        return "groq", groq_key
+    if configured_provider == "xai":
+        return "xai", xai_key or groq_key
+
+    if groq_key.startswith("gsk_"):
+        return "groq", groq_key
+    if xai_key.startswith("xai-"):
+        return "xai", xai_key
+    if groq_key.startswith("xai-"):
+        return "xai", groq_key
+    return "groq", groq_key
+
+
+def create_client(provider: str, api_key: str):
+    if provider == "xai":
+        return OpenAI(api_key=api_key, base_url="https://api.x.ai/v1")
+    return Groq(api_key=api_key)
+
+
+PROVIDER, API_KEY = get_provider_and_key()
+MODEL_NAME = os.getenv(
+    "XAI_MODEL" if PROVIDER == "xai" else "GROQ_MODEL",
+    "grok-2-latest" if PROVIDER == "xai" else "llama-3.3-70b-versatile",
+)
+client = create_client(PROVIDER, API_KEY)
+
+
+def safe_json_loads(raw_text: str):
+    clean = raw_text.replace("```json", "").replace("```", "").strip()
+    try:
+        return json.loads(clean)
+    except json.JSONDecodeError:
+        start = clean.find("{")
+        end = clean.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            return json.loads(clean[start:end + 1])
+        raise
+
+
+def validate_api_key(provider: str, api_key: str):
+    if not api_key:
+        if provider == "xai":
+            return "Backend configuration error: XAI_API_KEY is missing. Please set it in backend/.env and restart the server."
+        return "Backend configuration error: GROQ_API_KEY is missing. Please set it in backend/.env and restart the server."
+
+    if provider == "xai" and not api_key.startswith("xai-"):
+        return "Backend configuration error: xAI key must start with 'xai-'."
+    if provider == "groq" and not api_key.startswith("gsk_"):
+        return "Backend configuration error: Groq key must start with 'gsk_'."
+    return None
+
+
+def extract_delta_text(chunk):
+    try:
+        delta_content = chunk.choices[0].delta.content
+        if isinstance(delta_content, list):
+            parts = []
+            for item in delta_content:
+                text = getattr(item, "text", None)
+                if text:
+                    parts.append(text)
+            return "".join(parts)
+        return delta_content or ""
+    except Exception:
+        return ""
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_methods=["*"],
     allow_headers=["*"]
 )
@@ -35,89 +109,95 @@ class ChatRequest(BaseModel):
 async def chat(request: ChatRequest):
 
     async def generate():
+        try:
+            api_key_error = validate_api_key(PROVIDER, API_KEY)
+            if api_key_error:
+                yield api_key_error
+                return
 
-        # SKIP FLOW
-        if request.is_skip:
-            state["awaiting_answer"] = False
-            yield "No problem! Feel free to ask anything else."
-            return
+            # SKIP FLOW
+            if request.is_skip:
+                state["awaiting_answer"] = False
+                yield "No problem! Feel free to ask anything else."
+                return
 
-        # EVALUATION FLOW
-        if state["awaiting_answer"]:
-            eval_response = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+            # EVALUATION FLOW
+            if state["awaiting_answer"]:
+                eval_response = client.chat.completions.create(
+                    model=MODEL_NAME,
+                    messages=[
+                        {"role": "system", "content": evaluator_prompt(
+                            state["current_topic"],
+                            state["last_check_question"],
+                            request.user_input
+                        )},
+                        {"role": "user", "content": request.user_input}
+                    ]
+                )
+                raw = eval_response.choices[0].message.content
+                result = safe_json_loads(raw)
+                state["awaiting_answer"] = False
+
+                if result.get("correct"):
+                    yield result.get("encouragement", "Great job.")
+                else:
+                    if result.get("what_they_got_right"):
+                        yield f"You got this right: {result['what_they_got_right']}\n\n"
+                    yield f"Let us revisit this:\n{result.get('re_explanation', 'Let me explain this again in a simpler way.') }"
+                return
+
+            # INTENT DETECTION FLOW
+            intent_response = client.chat.completions.create(
+                model=MODEL_NAME,
                 messages=[
-                    {"role": "system", "content": evaluator_prompt(
-                        state["current_topic"],
-                        state["last_check_question"],
-                        request.user_input
-                    )},
+                    {"role": "system", "content": intent_detector_prompt(request.user_input)},
                     {"role": "user", "content": request.user_input}
                 ]
             )
-            raw = eval_response.choices[0].message.content
-            clean = raw.replace("```json", "").replace("```", "").strip()
-            result = json.loads(clean)
-            state["awaiting_answer"] = False
+            raw = intent_response.choices[0].message.content
+            intent = safe_json_loads(raw)
 
-            if result["correct"]:
-                yield result["encouragement"]
-            else:
-                if result["what_they_got_right"]:
-                    yield f"You got this right: {result['what_they_got_right']}\n\n"
-                yield f"Let us revisit this:\n{result['re_explanation']}"
-            return
+            if intent.get("needs_clarification"):
+                yield intent.get("clarification_question", "Could you clarify what concept you want to learn?")
+                return
 
-        # INTENT DETECTION FLOW
-        intent_response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {"role": "system", "content": intent_detector_prompt(request.user_input)},
-                {"role": "user", "content": request.user_input}
-            ]
-        )
-        raw = intent_response.choices[0].message.content
-        clean = raw.replace("```json", "").replace("```", "").strip()
-        intent = json.loads(clean)
+            if intent.get("style") == "unknown":
+                yield "Are you new to this topic or do you have some background?"
+                return
 
-        if intent["needs_clarification"]:
-            yield intent["clarification_question"]
-            return
+            state["current_topic"] = intent.get("concept", "this topic")
+            state["explanation_style"] = intent.get("style", "beginner")
 
-        if intent["style"] == "unknown":
-            yield "Are you new to this topic or do you have some background?"
-            return
+            # EXPLANATION FLOW
+            explain_response = client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=[
+                    {"role": "system", "content": explainer_prompt(
+                        state["current_topic"],
+                        state["explanation_style"]
+                    )},
+                    {"role": "user", "content": request.user_input}
+                ],
+                stream=True
+            )
 
-        state["current_topic"] = intent["concept"]
-        state["explanation_style"] = intent["style"]
+            full_response = ""
+            for chunk in explain_response:
+                text = extract_delta_text(chunk)
+                full_response += text
+                yield text
 
-        # EXPLANATION FLOW
-        explain_response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {"role": "system", "content": explainer_prompt(
-                    intent["concept"],
-                    intent["style"]
-                )},
-                {"role": "user", "content": request.user_input}
-            ],
-            stream=True
-        )
-
-        full_response = ""
-        for chunk in explain_response:
-            text = chunk.choices[0].delta.content or ""
-            full_response += text
-            yield text
-
-        # Extract check question after stream
-        try:
-            clean_full = full_response.replace("```json", "").replace("```", "").strip()
-            parsed = json.loads(clean_full)
-            state["last_check_question"] = parsed["check_question"]
-            state["awaiting_answer"] = True
-            yield f"\n\n|||CHECK|||{parsed['check_question']}|||END|||"
-        except:
-            pass
+            # Extract check question after stream
+            try:
+                parsed = safe_json_loads(full_response)
+                check_question = parsed.get("check_question")
+                if check_question:
+                    state["last_check_question"] = check_question
+                    state["awaiting_answer"] = True
+                    yield f"\n\n|||CHECK|||{check_question}|||END|||"
+            except Exception:
+                pass
+        except Exception as e:
+            yield f"Backend error while generating response: {str(e)}"
 
     return StreamingResponse(generate(), media_type="text/plain")
