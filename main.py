@@ -86,9 +86,21 @@ def extract_delta_text(chunk):
     except Exception:
         return ""
 
+
+def get_allowed_origins():
+    base_origins = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    frontend_origin = (os.getenv("FRONTEND_ORIGIN") or "").strip()
+    if frontend_origin:
+        base_origins.append(frontend_origin)
+    return base_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=get_allowed_origins(),
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_methods=["*"],
     allow_headers=["*"]
 )
